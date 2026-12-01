@@ -2,6 +2,6 @@ coastwide/
 NS/
 S/
 output/south/2026/lingcod/wcgbts/lat_32.1-40.2_years_2003-2025/delta_gamma/data/fit.rds
+output/k_models.rds
 .DS_Store
-
 .Rproj.user
