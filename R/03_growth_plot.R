@@ -8,204 +8,17 @@ library(sf)
 library(rnaturalearth)
 library(sdmTMB)
 library(ggplot2)
-bio_dat_raw <- pull_bio(common_name = "lingcod")
-names(bio_dat_raw) <- tolower(names(bio_dat_raw))
-bio_dat_raw$yday <- lubridate::yday(bio_dat_raw$date)
-
-#grabbing from the indexwc output
-load("output/coastwide/2019/lingcod/wcgbts/lat_32.1-48.5_years_2003-2019/delta_gamma/diagnostics/predictions.rdata")
-#load("output/south/2019/lingcod/wcgbts/lat_32.1-40.2_years_2003-2019/delta_gamma/diagnostics/predictions.rdata")
-head(predictions)
-exp(predictions$est)
-sex_selection='M'
-location_selection="Coastwide"
-l_inf<- 103.645
-
-run_growth<-function(sex_selection, location_selection, l_inf){
-  
-  message("Step 1/6: Filtering data and preparing variables...")
-  # filter out only females
-  bio_dat <- dplyr::filter(bio_dat_raw, sex == sex_selection)
-  # add y_lin -- 152 in table 1 Andrea paper
-  lin<- l_inf
-  bio_dat$y_lin <- log(lin - bio_dat$length_cm)
-  
-  bio_dat <- sdmTMB::add_utm_columns(
-    bio_dat,
-    ll_names = c("longitude_dd", "latitude_dd")
-  ) |>
-    dplyr::filter(!is.na(age))
-  
-  #pulling in haul and bio dat
-  haul_dat <- pull_haul()
-  names(haul_dat) <- tolower(names(haul_dat))
-  
-  message("Step 2/6: Generating SPDE mesh...")
-  #generating the mesh from biodat
-  mesh <- sdmTMB::make_mesh(bio_dat, xy_cols = c("X", "Y"), cutoff = 20)
-  mesh$mesh$n
-  
-  message("Step 3/6: Centering and scaling covariates...")
-  # center and scale data
-  year_pars <- c(mean(bio_dat$year), sd(bio_dat$year))
-  bio_dat$year_scaled <- (bio_dat$year - year_pars[1]) / year_pars[2]
-  age_pars <- c(mean(bio_dat$age), sd(bio_dat$age))
-  bio_dat$age_scaled <- (bio_dat$age - age_pars[1]) / age_pars[2]
-  bio_dat$fyear <- as.factor(bio_dat$year)
-  doy_pars <- c(mean(bio_dat$yday), sd(bio_dat$yday))
-  bio_dat$doy_scaled <- (bio_dat$yday - doy_pars[1]) / doy_pars[2]
-  bio_dat$doy_scaled2 <- bio_dat$doy_scaled^2
-  
-  map_list <- list(
-    ln_tau_Z = factor(rep(1, times = length(unique(bio_dat$fyear))))
-  )
-  
-  message("Step 4/6: Fitting sdmTMB model...")
-  # fitting the sdm
-  fit <- sdmTMB(
-    y_lin ~ age + fyear + doy_scaled + doy_scaled2, # reminder fyear is what you would pull out for comparison with a cov
-    spatial_varying = ~ age:fyear, #if fyear is dropped in main you want to keep it here!! (could put cov here too but less meaningful)
-    mesh = mesh,
-    spatiotemporal = "off", # off because random fields in age interaction
-    data = bio_dat,
-    time = "year",
-    control = sdmTMBcontrol(newton_loops = 1, map = map_list)
-  )
-  
-  message("Step 5/6: Filtering grid and calculating biomass weights...")
-  # Filter predictions grid by location BEFORE calculating biomass weights
-  # Generating the grid for the coastwide index
-  
-  pred_grid <- predictions
-  if (location == "Coastwide") {
-    # No filtering: keep coastwide predictions
-    pred_grid <- pred_grid
-  } else if (location == "N") {
-    pred_grid <- dplyr::filter(pred_grid, split_mendocino == "N")
-  } else if (location == "S") {
-    pred_grid <- dplyr::filter(pred_grid, split_mendocino == "S")
-  } else {
-    stop("Invalid location: must be 'N', 'S', or NULL.")
-  }
-  grid <- dplyr::mutate(pred_grid, age = 8, doy_scaled = 0, doy_scaled2 = 0)
-  grid <- replicate_df(
-    grid,
-    time_name = "year",
-    time_values = unique(bio_dat$year)
-  )
-  grid$fyear <- as.factor(grid$year)
-  
-  # 1. Clean grid with annual normalized biomass weights (sums to 1 per year)
-  grid_age8 <- predictions |>
-    sf::st_drop_geometry() |>
-    dplyr::ungroup() |>
-    dplyr::filter(year %in% unique(bio_dat$year)) |>
-    dplyr::group_by(year) |>
-    dplyr::mutate(
-      age = 8,
-      doy_scaled = 0,
-      doy_scaled2 = 0,
-      fyear = as.factor(year),
-      biomass_wt = exp(est) / sum(exp(est), na.rm = TRUE)
-    ) |>
-    dplyr::ungroup()
-  
-  grid_age9 <- dplyr::mutate(grid_age8, age = 9)
-  
-  message("Step 6/6: Running get_index() and compiling k_index...")
-  # 2. Run sdmTMB::get_index() with area = biomass_wt on your existing `fit`
-  idx_8FC <- sdmTMB::get_index(
-    fit,
-    newdata = grid_age8,
-    area = grid_age8$biomass_wt,
-    bias_correct = FALSE
-  )
-  
-  idx_9FC <- sdmTMB::get_index(
-    fit,
-    newdata = grid_age9,
-    area = grid_age9$biomass_wt,
-    bias_correct = FALSE
-  )
-  
-  # Final biomass-weighted k index using sdmTMB::get_index()
-  k_index <- data.frame(
-    year = idx_8FC$year,
-    k_est = idx_8FC$est - idx_9FC$est
-  )%>%
-    mutate(sex=sex_selection, location=location_selection)
-  
-  years <- sort(unique(grid_age8$year))
-  n_yrs <- length(years)
-  start_time <- Sys.time()
-  
-  k_summary <- lapply(seq_along(years), function(i) {
-    yr <- years[i]
-    yr_start <- Sys.time()
-    
-    # Print progress before starting the year
-    message(sprintf("[%d/%d] Processing year %s...", i, n_yrs, yr))
-    
-    # Subset grid to a single year
-    g8_yr <- dplyr::filter(grid_age8, year == yr)
-    g9_yr <- dplyr::filter(grid_age9, year == yr)
-    
-    # Normalize biomass weights for this year
-    # (Replace 'YOUR_BIOMASS_COL' with your actual column, and remove exp() if already natural scale)
-    w <- exp(g8_yr$est)
-    w <- w / sum(w)
-    
-    # Draw simulations for just this single year
-    set.seed(42)
-    s8 <- predict(fit, newdata = g8_yr, nsim = 200)
-    
-    set.seed(42)
-    s9 <- predict(fit, newdata = g9_yr, nsim = 200)
-    
-    # Compute weighted average of k = (y_8 - y_9) across space for each draw
-    yr_draws <- colSums((s8 - s9) * w)
-    
-    # Free up memory before the next year
-    rm(s8, s9)
-    gc(verbose = FALSE)
-    
-    # Print completion time for this year
-    yr_elapsed <- round(difftime(Sys.time(), yr_start, units = "secs"), 1)
-    message(sprintf("   -> Done (%s sec) | k_est = %.4f", yr_elapsed, mean(yr_draws)))
-    
-    data.frame(
-      year  = yr,
-      k_est = mean(yr_draws),
-      k_se  = sd(yr_draws),
-      k_lwr = quantile(yr_draws, 0.025),
-      k_upr = quantile(yr_draws, 0.975)
-    )
-  }) |> dplyr::bind_rows()
-  return(list(
-    k = k_summary,
-    fit_model = fit
-  ))
-}
-
-k_index_FC<- run_growth("F", "Coastwide",l_inf)
-
-
-#k_summary_north <- k_summary%>%mutate(region="N")
-#k_summary_south <- k_summary_south%>%mutate(region="S",sex="F")
- 
- 
+library(patchwork)
+models<- readRDS("output/k_models.rds")
+k_index<- readRDS("output/k_index.rds")
+models_plot<-tibble::lst(k_index_FC = k_index_FC$fit_model, k_index_MC = k_index_MC$fit_model)
 
 # 1. Base map projected to WGS84 / UTM Zone 10N (meters)
 coast <- ne_states(returnclass = "sf", country = "united states of america") |>
   st_crop(c(xmin = -145, ymin = 25, xmax = -117, ymax = 48.5)) |>
   st_transform(crs = 32610)
 
-# 2. Extract main 'age' fixed effect
-age_coef <- tidy(k_index_FC[["fit_model"]], effects = "fixed") |>
-  filter(term == "age") |>
-  pull(estimate)
-
-# 3. Prepare prediction grid for reference year and add UTM coordinates
+# 2. Prepare prediction grid (exact same as original)
 ref_year <- 2003
 
 pred_grid_sub <- predictions |>
@@ -218,87 +31,194 @@ pred_grid_sub <- predictions |>
     fyear = factor(year)
   )
 
-# 4. Predict from the fitted model
-preds <- predict(fit, newdata = pred_grid_sub)
+# 3. Combine into one dataframe using your exact original math
+build_k_df <- function(models, newdata = pred_grid_sub) {
+  purrr::imap_dfr(models, function(mod, name) {
+    age_coef <- tidy(mod, effects = "fixed") |>
+      filter(term == "age") |>
+      pull(estimate)
+    
+    predict(mod, newdata = newdata) |>
+      pivot_longer(
+        cols = starts_with("zeta_s_age:fyear"),
+        names_to = "zeta_s_fyear",
+        names_prefix = "zeta_s_age:fyear",
+        values_to = "zeta_s_vals"
+      ) |>
+      mutate(
+        model = name,
+        year_anom = as.integer(zeta_s_fyear),
+        k = -(zeta_s_vals + age_coef)
+      ) |>
+      group_by(X, Y) |>
+      mutate(
+        mean_k = mean(k, na.rm = TRUE),
+        sd_k = sd(k, na.rm = TRUE),
+        anom_k = k - mean_k
+      ) |>
+      ungroup()
+  })
+}
 
-# 5. Reshape and calculate k_f, spatial mean, and annual anomalies
-k_df <- preds |>
-  pivot_longer(
-    cols = starts_with("zeta_s_age:fyear"),
-    names_to = "zeta_s_fyear",
-    names_prefix = "zeta_s_age:fyear",
-    values_to = "zeta_s_vals"
-  ) |>
-  mutate(
-    year_anom = as.integer(zeta_s_fyear),
-    zeta_vals_age_adjusted = zeta_s_vals + age_coef,
-    k_f = -zeta_vals_age_adjusted
-  ) |>
-  group_by(X, Y) |>
-  mutate(
-    mean_k_f = mean(k_f, na.rm = TRUE),
-    sd_k_f = sd(k_f, na.rm = TRUE),
-    anom_k_f = k_f - mean_k_f
-  ) |>
-  ungroup()
-
-# Max absolute anomaly to keep diverging color scale centered at 0
-max_anom <- max(abs(k_df$anom_k_f), na.rm = TRUE)
-
-# 6. Plot spatial anomalies by year
-ggplot(coast) +
-  geom_tile(
-    data = k_df,
-    aes(x = X * 1000, y = Y * 1000, fill = anom_k_f),
-    width = 4000,
-    height = 4000
-  ) +
-  geom_sf(fill = "grey85", color = "grey40", linewidth = 0.25) +
-  scale_fill_distiller(
-    palette = "RdBu",
-    direction = 1,
-    limits = c(-max_anom, max_anom),
-    name = expression(Delta * k[f])
-  ) +
-  facet_wrap(~ year_anom) +
-  coord_sf(
-    xlim = range(k_df$X * 1000, na.rm = TRUE),
-    ylim = range(k_df$Y * 1000, na.rm = TRUE),
-    expand = FALSE
-  ) +
-  theme_bw() +
-  xlab("") +
-  ylab("") +
-  labs(
-    title = "Lingcod (Female) - Annual Spatial Growth Anomalies",
-    subtitle = expression("Anomaly relative to site-level mean (" * Delta * k[f] == k[f] - bar(k)[f] * ")")
-  ) +
-  theme(
-    strip.background = element_rect(fill = "white"),
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid = element_blank()
-  )
-
-
-# 6. Plot spatial anomalies by year
-
-ggplot(coast) +
-     geom_sf() +
+# 4. Plot function using sex-specific max_anom
+plot_annual_anom <- function(k_df, model_name, title = model_name) {
+  df_sub   <- filter(k_df, model == model_name)
+  max_anom <- max(abs(df_sub$anom_k), na.rm = TRUE)
+  
+  ggplot(coast) +
     geom_tile(
-         data = dplyr::distinct(k_df, X, Y, mean_k_f),
-         aes(x = X * 1000, y = Y * 1000, fill = mean_k_f),
-         width = 4000,
-        height = 4000
-       ) +
-     scale_fill_viridis_c(name = expression(k[f])) +
-     coord_sf(
-         xlim = range(k_df$X * 1000),
-         ylim = range(k_df$Y * 1000)
-       ) +
+      data = df_sub,
+      aes(x = X * 1000, y = Y * 1000, fill = anom_k),
+      width = 4000, height = 4000
+    ) +
+    geom_sf(fill = "grey85", color = "grey40", linewidth = 0.25) +
+    scale_fill_distiller(
+      palette = "RdBu", direction = 1,
+      limits = c(-max_anom, max_anom),
+      name = expression(Delta * k)
+    ) +
+    facet_wrap(~ year_anom) +
+    coord_sf(
+      xlim = range(df_sub$X * 1000, na.rm = TRUE),
+      ylim = range(df_sub$Y * 1000, na.rm = TRUE),
+      expand = FALSE
+    ) +
     theme_bw() +
-    xlab("") + ylab("") +
-    labs(subtitle = "Lingcod (Female) - Mean Growth Rate") +
+    labs(x = NULL, y = NULL, title = title) +
     theme(
-         strip.background = element_rect(fill = "white"),
-         axis.text.x = element_text(angle = 45, hjust = 1)
-       )
+      strip.background = element_rect(fill = "white"),
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      panel.grid = element_blank()
+    )
+}
+
+plot_mean_k <- function(k_df, model_name, title = model_name) {
+  df_sub <- filter(k_df, model == model_name) |> distinct(X, Y, mean_k)
+  
+  ggplot(coast) +
+    geom_sf() +
+    geom_tile(
+      data = df_sub,
+      aes(x = X * 1000, y = Y * 1000, fill = mean_k),
+      width = 4000, height = 4000
+    ) +
+    scale_fill_viridis_c(name = "k") +
+    coord_sf(
+      xlim = range(df_sub$X * 1000, na.rm = TRUE),
+      ylim = range(df_sub$Y * 1000, na.rm = TRUE)
+    ) +
+    theme_bw() +
+    labs(x = NULL, y = NULL, subtitle = title) +
+    theme(
+      strip.background = element_rect(fill = "white"),
+      axis.text.x = element_text(angle = 45, hjust = 1)
+    )
+}
+
+plot_k_trends <- function(
+    data,
+    title = "k_est Trends Over Time by Sex and Region",
+    subtitle = "Error bars represent ±1 Standard Error (SE)"
+) {
+  ggplot(data, aes(x = year, y = k_est, color = location_selection)) +
+    geom_errorbar(
+      aes(ymin = k_est - k_se, ymax = k_est + k_se),
+      width = 0.2,
+      alpha = 0.7
+    ) +
+    geom_line(linewidth = 1) +
+    geom_point(size = 2) +
+    facet_wrap(
+      ~ sex_selection,
+      scales = "free_y",
+      labeller = labeller(sex_selection = c("F" = "Female", "M" = "Male"))
+    ) +
+    labs(
+      title = title,
+      subtitle = subtitle,
+      x = "Year",
+      y = "k Estimate (k_est)",
+      color = "Region"
+    ) +
+    theme_bw() +
+    theme(
+      legend.position = "bottom",
+      strip.background = element_rect(fill = "gray90"),
+      strip.text = element_text(face = "bold", size = 11)
+    )
+}
+
+plot_k_zscore <- function(
+    k_df,
+    model_name,
+    subtitle = paste(model_name, "- Standardized Growth Rate Anomaly (SD)"),
+    legend_label = expression(z(k))
+) {
+  plot_df <- k_df |>
+    dplyr::filter(model == model_name) |>
+    dplyr::distinct(X, Y, mean_k) |>
+    dplyr::mutate(
+      z_score = (mean_k - mean(mean_k, na.rm = TRUE)) / sd(mean_k, na.rm = TRUE)
+    )
+  
+  max_abs <- max(abs(plot_df$z_score), na.rm = TRUE)
+  
+  ggplot(coast) +
+    geom_sf() +
+    geom_tile(
+      data = plot_df,
+      aes(x = X * 1000, y = Y * 1000, fill = z_score),
+      width = 4000,
+      height = 4000
+    ) +
+    scale_fill_gradient2(
+      name = legend_label,
+      low = "#2166ac",
+      mid = "white",
+      high = "#b2182b",
+      midpoint = 0,
+      limits = c(-max_abs, max_abs)
+    ) +
+    coord_sf(
+      xlim = range(plot_df$X * 1000, na.rm = TRUE),
+      ylim = range(plot_df$Y * 1000, na.rm = TRUE)
+    ) +
+    theme_bw() +
+    xlab("") +
+    ylab("") +
+    labs(subtitle = subtitle) +
+    theme(
+      strip.background = element_rect(fill = "white"),
+      axis.text.x = element_text(angle = 45, hjust = 1)
+    )
+}
+
+# Pass existing model list to be plotted
+k_df <- build_k_df(models_plot, pred_grid_sub)
+
+#### Generating the growth plots ####
+
+plot_annual_anom(k_df, "k_index_FC", "Female - Annual Spatial Growth Anomalies")
+plot_annual_anom(k_df, "k_index_MC", "Male - Annual Spatial Growth Anomalies")
+
+plot_mean_k(k_df, "k_index_FC", "Female - Mean Growth Rate")
+plot_mean_k(k_df, "k_index_MC", "Male - Mean Growth Rate")
+
+plot_k_trends(
+  k_index,
+  title = "k_est Trends Over Time"
+)
+
+plot_k_zscore(
+  k_df,
+  model_name = "k_index_MC",
+  subtitle = "Lingcod (Male) - Standardized Growth Rate Anomaly (SD)",
+  legend_label = expression(z(k[m]))
+)
+
+plot_k_zscore(
+  k_df,
+  model_name = "k_index_FC",
+  subtitle = "Lingcod (Female) - Standardized Growth Rate Anomaly (SD)",
+  legend_label = expression(z(k[f]))
+)
