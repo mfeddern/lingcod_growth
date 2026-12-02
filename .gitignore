@@ -1,6 +1,7 @@
 coastwide/
 NS/
 S/
+data/PacFIN.LCOD.bds.24.Sep.2026.RData
 output/south/2026/lingcod/wcgbts/lat_32.1-40.2_years_2003-2025/delta_gamma/data/fit.rds
 output/k_models.rds
 .DS_Store
